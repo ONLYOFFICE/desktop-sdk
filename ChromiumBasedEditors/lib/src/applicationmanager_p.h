@@ -644,6 +644,9 @@ namespace NSSystem
 		// from .local/share
 		bool SaveFile(const std::wstring& sFile)
 		{
+			if (m_pLocker->Replace(sFile))
+				return true;
+
 			DWORD nSection = 10 * 1024 * 1024;
 			DWORD nFileSize = 0;
 
@@ -652,6 +655,13 @@ namespace NSSystem
 				return false;
 
 			nFileSize = (DWORD)oFile.GetFileSize();
+
+			// the original file will be overwritten, so check the disk space before touching it
+			if (!m_pLocker->Reserve(nFileSize))
+			{
+				oFile.CloseFile();
+				return false;
+			}
 
 			DWORD nChunkSize = nSection;
 			DWORD nNeedWrite = nFileSize;
