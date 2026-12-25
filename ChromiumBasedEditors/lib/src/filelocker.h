@@ -95,6 +95,12 @@ namespace NSSystem
 		virtual bool Truncate(DWORD dwPosition) = 0;
 		virtual bool WriteFile(const void* pData, DWORD dwBytesToWrite, DWORD& dwSizeWrite) = 0;
 
+		// Replaces the locked file with a copy of sFile at once: there is always either the old or the new complete file.
+		// Returns false if it is impossible, the locked file is not changed in this case
+		virtual bool Replace(const std::wstring& sFile);
+		// Reserves disk space for overwriting the file. Returns false if there is not enough space
+		virtual bool Reserve(DWORD dwSize);
+
 		virtual bool IsEmpty();
 
 		static LockType IsLocked(const std::wstring& file);

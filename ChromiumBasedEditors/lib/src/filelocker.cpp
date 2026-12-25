@@ -480,6 +480,13 @@ namespace NSSystem
 #ifdef _LINUX
 
 #include <fcntl.h>
+#if defined(_LINUX) && !defined(_MAC)
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/xattr.h>
+#include <vector>
+#endif
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -677,6 +684,131 @@ namespace NSSystem
 			CHandlesMonitor::Instance().Remove(m_sFile);
 			return true;
 		}
+
+#if defined(_LINUX) && !defined(_MAC)
+		virtual bool Replace(const std::wstring& sFile)
+		{
+			// rename() must not replace a symlink itself
+			char* pRealPath = realpath(U_TO_UTF8(m_sFile).c_str(), NULL);
+			if (!pRealPath)
+				return false;
+			std::string sDst(pRealPath);
+			free(pRealPath);
+
+			// Don't lose hard links and the owner, and don't touch a file that has been replaced by another program
+			struct stat oStat, oStatLocked;
+			if (-1 == m_nDescriptor || 0 != fstat(m_nDescriptor, &oStatLocked) || 0 != stat(sDst.c_str(), &oStat) ||
+				oStat.st_dev != oStatLocked.st_dev || oStat.st_ino != oStatLocked.st_ino ||
+				!S_ISREG(oStat.st_mode) || 1 != oStat.st_nlink || geteuid() != oStat.st_uid)
+				return false;
+
+			std::string::size_type nName = sDst.rfind('/') + 1;
+			std::string sDir = sDst.substr(0, nName);
+			std::string sTmp = sDir + ".~save." + sDst.substr(nName);
+
+			int nSrc = open(U_TO_UTF8(sFile).c_str(), O_RDONLY);
+			if (-1 == nSrc)
+				return false;
+
+			unlink(sTmp.c_str()); // could be left after a crash
+			bool bResult = false;
+			int nTmp = open(sTmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+			if (-1 != nTmp)
+			{
+				bResult = CopyData(nSrc, nTmp) && CopyAttributes(sDst, oStat, nTmp) && 0 == fsync(nTmp);
+				bResult = (0 == close(nTmp)) && bResult;
+				bResult = bResult && 0 == rename(sTmp.c_str(), sDst.c_str());
+				if (!bResult)
+					unlink(sTmp.c_str());
+			}
+			close(nSrc);
+
+			if (bResult)
+			{
+				int nDir = open(sDir.c_str(), O_RDONLY);
+				if (-1 != nDir)
+				{
+					fsync(nDir);
+					close(nDir);
+				}
+
+				// the descriptor belongs to the old file
+				Unlock();
+				Lock();
+			}
+			return bResult;
+		}
+
+		virtual bool Reserve(DWORD dwSize)
+		{
+			struct stat oStat;
+			if (-1 == m_nDescriptor || 0 == dwSize || 0 != fstat(m_nDescriptor, &oStat))
+				return true;
+
+			if (0 == fallocate(m_nDescriptor, FALLOC_FL_KEEP_SIZE, 0, (off_t)dwSize))
+				return true;
+
+			// other errors: not supported by the file system
+			if (ENOSPC != errno && EDQUOT != errno && EFBIG != errno)
+				return true;
+
+			// free what has been reserved
+			if (0 != ftruncate(m_nDescriptor, oStat.st_size)) {}
+			return false;
+		}
+
+	private:
+		static bool CopyData(int nSrc, int nDst)
+		{
+			std::vector<char> arBuffer(1024 * 1024);
+			while (true)
+			{
+				ssize_t nRead = read(nSrc, arBuffer.data(), arBuffer.size());
+				if (nRead <= 0)
+					return 0 == nRead;
+
+				for (ssize_t nPos = 0; nPos < nRead;)
+				{
+					ssize_t nWrite = write(nDst, arBuffer.data() + nPos, nRead - nPos);
+					if (nWrite <= 0)
+						return false;
+					nPos += nWrite;
+				}
+			}
+		}
+
+		// group, permissions, acl and other extended attributes
+		static bool CopyAttributes(const std::string& sSrc, const struct stat& oStat, int nDst)
+		{
+			struct stat oStatDst;
+			if (0 != fstat(nDst, &oStatDst))
+				return false;
+			if (oStat.st_gid != oStatDst.st_gid && 0 != fchown(nDst, (uid_t)-1, oStat.st_gid))
+				return false;
+			if (0 != fchmod(nDst, oStat.st_mode & 07777))
+				return false;
+
+			ssize_t nSize = listxattr(sSrc.c_str(), NULL, 0);
+			if (nSize <= 0)
+				return 0 == nSize || ENOTSUP == errno;
+
+			std::vector<char> arNames(nSize);
+			nSize = listxattr(sSrc.c_str(), arNames.data(), arNames.size());
+			for (ssize_t nPos = 0; nPos < nSize; nPos += strlen(&arNames[nPos]) + 1)
+			{
+				const char* sName = &arNames[nPos];
+				ssize_t nValue = getxattr(sSrc.c_str(), sName, NULL, 0);
+				std::vector<char> arValue(nValue > 0 ? nValue : 1);
+				if (nValue > 0)
+					nValue = getxattr(sSrc.c_str(), sName, arValue.data(), arValue.size());
+
+				// labels of security modules are set by the system
+				if ((nValue < 0 || 0 != fsetxattr(nDst, sName, arValue.data(), nValue, 0)) && 0 != strncmp(sName, "security.", 9))
+					return false;
+			}
+			return nSize >= 0;
+		}
+#endif
 
 	public:
 		static bool IsUseLockFile()
@@ -1119,6 +1251,16 @@ namespace NSSystem
 	}
 
 	bool CFileLocker::StartWrite()
+	{
+		return true;
+	}
+
+	bool CFileLocker::Replace(const std::wstring& sFile)
+	{
+		return false;
+	}
+
+	bool CFileLocker::Reserve(DWORD dwSize)
 	{
 		return true;
 	}
